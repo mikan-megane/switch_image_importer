@@ -1,0 +1,179 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Switch Photo Importer</title>
+    <script src="https://unpkg.com/alpinejs" defer></script>
+    <script src="https://unpkg.com/html5-qrcode"></script> 
+    <style>
+        /* スタイルは省略、以前と同じ */
+        body { font-family: sans-serif; margin: 2em; background: #f4f4f4; }
+        h1 { color: #333; }
+        #qr-reader { width: 100%; max-width: 500px; margin: 20px auto; border: 1px solid #ccc; padding: 10px; border-radius: 8px; }
+        .loading { margin-top: 20px; font-size: 1.1em; color: darkblue; }
+        #gallery { margin-top: 20px; display: flex; flex-wrap: wrap; gap: 10px; }
+        #gallery img { width: 200px; height: auto; border: 2px solid #ccc; border-radius: 5px; }
+        .error { color: red; font-weight: bold; }
+        [x-cloak] { display: none !important; }
+    </style>
+</head>
+<body x-data="appData()">
+
+    <h1>Nintendo Switch 写真インポーター</h1>
+    
+    <div id="statusMessage">
+        <p x-text="statusMessage"></p>
+    </div>
+
+    <div id="qr-reader-container" x-show="!isLoading && !isFinished" x-cloak>
+        <h2>QRコード読み取り</h2>
+        <div id="qr-reader"></div>
+        <p>（カメラの使用許可を求められます。HTTPS接続が必要です。）</p>
+    </div>
+
+    <div x-show="isLoading" x-cloak class="loading">
+        <p>Switchに接続して写真をダウンロード中です...<br>完了まで1〜2分かかることがあります。</p>
+    </div>
+
+    <div x-show="error" x-cloak class="error">
+        <p>❌ エラー: <span x-text="error"></span></p>
+    </div>
+
+    <div id="gallery">
+        <template x-for="file in files" :key="file">
+            <img :src="'/photos/' + file" :alt="file" loading="lazy">
+        </template>
+    </div>
+    <script>
+        // ★★★ 修正箇所: 引数を削除し、init() 内でURLから直接データを取得 ★★★
+        function appData() {
+            return {
+                // --- アプリケーションの状態 ---
+                isLoading: false,
+                isFinished: false,
+                error: null,
+                files: [],
+                statusMessage: 'QRコード、またはGETパラメーターを待機中です...',
+                html5QrcodeScanner: null,
+                
+                // --- 初期化ロジック ---
+                init() {
+                    // URLSearchParams APIを使って、URLから直接 'wifi_string' を取得
+                    const urlParams = new URLSearchParams(window.location.search);
+                    const wifiString = urlParams.get('wifi_string');
+
+                    if (wifiString) {
+                        this.statusMessage = 'GETパラメーターを解析中です...';
+                        const { ssid, password } = this.parseWifiStringJS(wifiString);
+                        
+                        if (ssid && password) {
+                            this.startImport(ssid, password);
+                        } else {
+                            this.error = "GETパラメータの解析に失敗しました。フォーマットを確認してください。";
+                            this.statusMessage = 'カメラを起動してQRコードを読み取ってください。';
+                            this.startQrScanner();
+                        }
+                    } else {
+                        this.statusMessage = 'カメラを起動してQRコードを読み取ってください。';
+                        this.startQrScanner();
+                    }
+                },
+
+                // --- QRコードリーダー関連 ---
+                parseWifiStringJS(wifiString) {
+                    // Python側の解析ロジックをJavaScriptで実行
+                    const decodedString = decodeURIComponent(wifiString);
+                    const ssidMatch = decodedString.match(/S:(.*?);/);
+                    const passMatch = decodedString.match(/P:(.*?)(;|$)/); 
+                    
+                    return {
+                        ssid: ssidMatch ? ssidMatch[1] : null,
+                        password: passMatch ? passMatch[1] : null
+                    };
+                },
+
+                startQrScanner() {
+                    // 既にスキャナーが初期化されている場合は何もしない
+                    if (this.html5QrcodeScanner && this.html5QrcodeScanner.getState() !== 6) {
+                        return; 
+                    }
+                    
+                    this.html5QrcodeScanner = new Html5QrcodeScanner(
+                        "qr-reader", 
+                        { fps: 10, qrbox: { width: 250, height: 250 } }, 
+                        /* verbose= */ false
+                    );
+                    
+                    const onScanSuccess = (decodedText, decodedResult) => {
+                        // ★修正点: isLoadingがtrueの場合は、処理をブロックする★
+                        if (this.isLoading || this.isFinished) {
+                            return; // 既にインポート処理が進行中なら何もしない
+                        }
+                        
+                        if (decodedText.toUpperCase().startsWith('WIFI:S:')) {
+                            const { ssid, password } = this.parseWifiStringJS(decodedText);
+                            if (ssid && password) {
+                                this.startImport(ssid, password);
+                            }
+                        }
+                    };
+
+                    // レンダリング前にHTMLの内容をクリアして確実に1つだけ表示
+                    document.getElementById("qr-reader").innerHTML = "";
+                    this.html5QrcodeScanner.render(onScanSuccess);
+                },
+
+                // --- インポート処理 ---
+                async startImport(ssid, password) {
+                    // ★修正点: isLoadingがtrueの場合は、処理をブロックする★
+                    if (this.isLoading || this.isFinished) {
+                        return; // 既にインポート処理が進行中なら何もしない
+                    }
+                    this.isLoading = true;
+                    this.error = null;
+                    this.files = [];
+                    this.isFinished = false;
+
+                    // スキャナーを停止
+                    if (this.html5QrcodeScanner) {
+                        this.html5QrcodeScanner.pause(); 
+                        await this.html5QrcodeScanner.clear(); 
+                    }
+
+                    this.statusMessage = `Wi-Fi情報を受信しました (SSID: ${ssid})。処理を開始します...`;
+
+                    try {
+                        const response = await fetch('/run_import', {
+                            method: 'POST',
+                            headers: { 'Content-Type': 'application/json' },
+                            body: JSON.stringify({ ssid: ssid, password: password })
+                        });
+
+                        const data = await response.json();
+
+                        if (!response.ok) {
+                            throw new Error(data.error || '不明なエラーが発生しました。');
+                        }
+
+                        this.files = data.files || [];
+                        this.isFinished = true;
+
+                        if (this.files.length > 0) {
+                            this.statusMessage = `✅ インポートが完了しました (${this.files.length}枚)。`;
+                        } else {
+                            this.statusMessage = `⚠️ 処理は完了しましたが、写真が見つかりませんでした。Switchの画面を確認してください。`;
+                        }
+
+                    } catch (error) {
+                        this.error = '致命的なエラー: ' + error.message;
+                        this.statusMessage = `❌ エラーが発生しました。`;
+                    } finally {
+                        this.isLoading = false;
+                    }
+                }
+            };
+        }
+    </script>
+</body>
+</html>
